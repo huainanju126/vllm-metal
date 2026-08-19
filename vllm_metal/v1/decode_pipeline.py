@@ -171,12 +171,21 @@ class PendingSampleStep:
 class MetalAsyncModelRunnerOutput(AsyncModelRunnerOutput):
     """Deferred step output; ``get_output()`` blocks until tokens resolve."""
 
-    def __init__(self, pipeline: DecodePipeline, serial: int) -> None:
+    def __init__(
+        self,
+        pipeline: DecodePipeline,
+        serial: int,
+        kv_connector_output=None,
+    ) -> None:
         self._pipeline = pipeline
         self._serial = serial
+        self._kv_connector_output = kv_connector_output
 
     def get_output(self) -> ModelRunnerOutput:
-        return self._pipeline.resolve(self._serial)
+        output = self._pipeline.resolve(self._serial)
+        if self._kv_connector_output is not None:
+            output.kv_connector_output = self._kv_connector_output
+        return output
 
 
 class DecodePipeline:
@@ -249,7 +258,11 @@ class DecodePipeline:
         if not decision.eligible:
             self.barrier()
 
-    def submit(self, step: PendingSampleStep) -> MetalAsyncModelRunnerOutput:
+    def submit(
+        self,
+        step: PendingSampleStep,
+        kv_connector_output=None,
+    ) -> MetalAsyncModelRunnerOutput:
         """Register a deferred step and return its async output wrapper."""
         if not self._step_eligible:
             raise RuntimeError(
@@ -273,7 +286,9 @@ class DecodePipeline:
         self._pending = step
         self._pending_serial += 1
         self._rows = {entry.req_id: entry.row for entry in step.entries}
-        return MetalAsyncModelRunnerOutput(self, self._pending_serial)
+        return MetalAsyncModelRunnerOutput(
+            self, self._pending_serial, kv_connector_output
+        )
 
     def assemble_decode_input_ids(
         self, decode_segments: Sequence[PagedDecodeSegment]
