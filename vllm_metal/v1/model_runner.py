@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from importlib.metadata import entry_points
 from typing import Any, Literal, NamedTuple, TypeAlias, cast
 
+import time
+
 import mlx.core as mx
 import numpy as np
 import torch
@@ -41,6 +43,10 @@ from vllm.v1.outputs import (
     LogprobsLists,
     ModelRunnerOutput,
 )
+from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
+
+from vllm_metal import envs
+from vllm_metal.kv_connector import MetalKVConnectorBridge
 from vllm.v1.sample.logits_processor import LOGITSPROCS_GROUP
 from vllm.v1.sample.metadata import SamplingMetadata
 from vllm.v1.sample.sampler import Sampler
@@ -126,7 +132,6 @@ from vllm_metal.v1.structured_output import MetalStructuredOutputApplier
 
 logger = init_logger(__name__)
 
-
 SchedulerMemoryReportingMode: TypeAlias = Literal[
     "stt_nominal",
     "paged_attention_capacity",
@@ -135,13 +140,11 @@ SchedulerMemoryReportingMode: TypeAlias = Literal[
     "single_sequence_estimate",
 ]
 
-
 def _lora_id_from_request_data(new_req: NewRequestData) -> int | None:
     """Pull the int LoRA ID off a `NewRequestData` record."""
     if new_req.lora_request is None:
         return None
     return int(new_req.lora_request.lora_int_id)
-
 
 def _create_request_generator(
     device: torch.device,
@@ -159,7 +162,6 @@ def _create_request_generator(
     generator = torch.Generator(device=device)
     generator.manual_seed(sampling_params.seed)
     return generator
-
 
 @dataclass
 class RequestState:
@@ -183,7 +185,6 @@ class RequestState:
     # ``len(token_ids) - 1 + mrope_position_delta``; ``None`` for text-only.
     mrope_position_delta: int | None = None
 
-
 class PrefillRequest(NamedTuple):
     """Packed prefill request passed to ``_start_paged_forward``."""
 
@@ -198,7 +199,6 @@ class PrefillRequest(NamedTuple):
     lora_id: int | None = None  # None = no LoRA adapter for this request
     pooling_params: PoolingParams | None = None
 
-
 @dataclass
 class _PendingPrefillEntry:
     """Paged prefill work plus the metadata needed for post-processing."""
@@ -206,7 +206,6 @@ class _PendingPrefillEntry:
     output_idx: int
     prefill: PrefillRequest
     result_mode: Literal["intermediate", "new_final", "cached_final"]
-
 
 @dataclass
 class _ExecutionBatch:
@@ -305,7 +304,6 @@ class _PagedForwardState(NamedTuple):
     # forward was available (skip-sampling is decoupled from skip-projection
     # so unsupported models cannot advance seeded RNG on a discarded token).
     intermediate_only: bool = False
-
 
 class MetalModelRunner:
     """Model runner for MLX-based inference on Metal.
@@ -410,6 +408,14 @@ class MetalModelRunner:
 
         # Structured-output bitmask applier for the paged path.
         self._structured_output_applier = MetalStructuredOutputApplier()
+
+        # KV connector (ExOffloadingConnector) for the paged path: registered
+        # after the KV cache is initialized; None when no kv-transfer config
+        # is set. The bridge moves MLX KV data to/from the CPU torch mirrors
+        # the connector's FileStorage reads/writes.
+        self._kv_connector: ActiveKVConnector | None = None
+        self._kv_bridge: MetalKVConnectorBridge | None = None
+        self._kv_connector_output = None
 
         # One-step-ahead decode pipelining (owner: decode_pipeline.py).
         # Gate-eligible pure-decode greedy steps defer the sampling sync one
@@ -732,6 +738,70 @@ class MetalModelRunner:
         This method exists to satisfy the engine's initialization protocol.
         """
         self._cache_policy.initialize_kv_cache(kv_cache_config)
+        self._ensure_kv_connector()
+
+    def _ensure_kv_connector(self) -> None:
+        """Register the MLX paged KV cache with the KV connector, if any.
+
+        Called once the paged runtime's KV cache exists. Without a
+        kv-transfer config (or on the non-paged path) the connector stays
+        None and the engine runs as before.
+        """
+        if self._kv_connector is not None:
+            return
+        from vllm.distributed.kv_transfer import has_kv_transfer_group
+
+        runtime = self._paged_attention_runtime
+        if not has_kv_transfer_group() or runtime is None:
+            return
+        kv_cache = runtime.kv_cache
+        try:
+            bridge = MetalKVConnectorBridge(kv_cache)
+        except NotImplementedError as exc:
+            logger.warning(
+                "KV connector disabled: %s", exc
+            )
+            return
+        self._kv_bridge = bridge
+        self._kv_connector = ActiveKVConnector(self.vllm_config, bridge.tensors)
+        logger.info("Registered Metal paged KV cache with the KV connector")
+
+    def _wait_and_sync_loaded_kv(self, scheduler_output: SchedulerOutput) -> None:
+        """Wait for pending KV loads and copy the mirror tensors into MLX.
+
+        Called between pre_forward (which submits the async file reads) and
+        the forward pass, so the loaded blocks are in the MLX cache before
+        the model reads them.
+        """
+        if self._kv_bridge is None:
+            return
+        metadata = scheduler_output.kv_connector_metadata
+        if metadata is None or not metadata.load_req_ctx:
+            return
+        self._kv_bridge.wait_for_loads(metadata.load_req_ctx)
+
+    def _sync_saved_kv(self, scheduler_output: SchedulerOutput) -> None:
+        """Copy blocks scheduled for save from MLX into the mirror tensors.
+
+        Called after the forward pass is evaluated and before post_forward,
+        whose get_finished() submits the async file write from the mirrors.
+        """
+        if self._kv_bridge is None:
+            return
+        metadata = scheduler_output.kv_connector_metadata
+        if metadata is None or not metadata.save_req_ctx:
+            return
+        for ctx in metadata.save_req_ctx:
+            if ctx.exkvcache.block_ids:
+                self._kv_bridge.sync_to_host(ctx.exkvcache.block_ids)
+
+    def _finalize_output(self, batch: _ExecutionBatch) -> ModelRunnerOutput:
+        """Build the runner output and attach the pending KV connector output."""
+        output = self._build_output(batch)
+        if self._kv_connector_output is not None:
+            output.kv_connector_output = self._kv_connector_output
+            self._kv_connector_output = None
+        return output
 
     def reset_mm_cache(self) -> None:
         """Reset profiling-time multimodal cache state when present."""
@@ -2585,6 +2655,10 @@ class MetalModelRunner:
         if self._uses_encoder_pooling_backend():
             return self._run_encoder_pooling_batch(scheduler_output)
 
+        # The kv-transfer connector is created after initialize_kv_cache, so
+        # registration may only be possible now (idempotent).
+        self._ensure_kv_connector()
+
         # Gate the decode pipeline for this step BEFORE any state mutation:
         # an ineligible step must resolve the pending deferred sample first so
         # the synchronous path never observes a pending token placeholder.
@@ -2666,6 +2740,9 @@ class MetalModelRunner:
         self._collect_cached_requests(batch, cached_reqs, scheduler_output)
 
         if self._paged_attention_runtime is not None and batch.has_paged_work():
+            if self._kv_connector is not None:
+                self._kv_connector.pre_forward(scheduler_output)
+                self._wait_and_sync_loaded_kv(scheduler_output)
             prefill_pack = self._build_prefill_pack(batch)
             self._lora.prepare_step(
                 self._paged_lora_routing(batch.paged_decode_reqs, prefill_pack)
@@ -2682,7 +2759,12 @@ class MetalModelRunner:
                 if runtime is not None:
                     runtime.materialize_pending_state()
                 self._validate_scheduled_outputs(batch, scheduler_output)
-                return self._build_output(batch)
+                if self._kv_connector is not None:
+                    self._sync_saved_kv(scheduler_output)
+                    self._kv_connector_output = self._kv_connector.post_forward(
+                        scheduler_output.finished_req_ids
+                    )
+                return self._finalize_output(batch)
             return None
 
         # Defensive invariant: the vLLM scheduler sets has_structured_output_requests
@@ -2708,9 +2790,23 @@ class MetalModelRunner:
         if runtime is not None:
             runtime.materialize_pending_state()
         self._validate_scheduled_outputs(batch, scheduler_output)
+        if self._kv_connector is not None:
+            # No paged forward ran, so the connector only exchanges
+            # pending save/load state (GPU path's no_forward semantics).
+            # A WAITING-for-load step still has to wait for its file reads
+            # and sync the mirrors into MLX before the promoted step reads
+            # the cache, and finished requests need their MLX KV synced into
+            # the mirrors before the save task writes the files; skipping
+            # either leaves stale block/file contents.
+            self._kv_connector.pre_forward(scheduler_output)
+            self._wait_and_sync_loaded_kv(scheduler_output)
+            self._sync_saved_kv(scheduler_output)
+            self._kv_connector_output = self._kv_connector.post_forward(
+                scheduler_output.finished_req_ids
+            )
         if not batch.req_ids:
-            return self._build_output(batch)
-        output = self._build_output(batch)
+            return self._finalize_output(batch)
+        output = self._finalize_output(batch)
         if self._is_pooling:
             return output
         self._pending_output = output
@@ -2747,12 +2843,18 @@ class MetalModelRunner:
                         "the gate must block structured-output steps."
                     )
                 return self._submit_deferred_decode_sample()
+            kv_metadata = self._execute_model_state.scheduler_output
             batch, scheduler_output = self._sample_paged_batch(grammar_output)
             runtime = self._paged_attention_runtime
             if runtime is not None:
                 runtime.materialize_pending_state()
             self._validate_scheduled_outputs(batch, scheduler_output)
-            return self._build_output(batch)
+            if self._kv_connector is not None:
+                self._sync_saved_kv(kv_metadata)
+                self._kv_connector_output = self._kv_connector.post_forward(
+                    scheduler_output.finished_req_ids
+                )
+            return self._finalize_output(batch)
 
         # Non-paged path: return output built by execute_model
         if self._pending_output is not None:
@@ -2823,13 +2925,23 @@ class MetalModelRunner:
         runtime = self._paged_attention_runtime
         if runtime is not None:
             runtime.materialize_pending_state()
+        kv_connector_output = None
+        if self._kv_connector is not None:
+            # The forward is already queued; sync the blocks scheduled for
+            # save into the mirrors and submit the connector's save before
+            # deferring the sample sync (get_output resolves later).
+            self._sync_saved_kv(paged_state.scheduler_output)
+            kv_connector_output = self._kv_connector.post_forward(
+                paged_state.scheduler_output.finished_req_ids
+            )
         return self._decode_pipeline.submit(
             PendingSampleStep(
                 tokens=tokens,
                 entries=tuple(entries),
                 batch=batch,
                 scheduler_output=paged_state.scheduler_output,
-            )
+            ),
+            kv_connector_output=kv_connector_output,
         )
 
     def generate(

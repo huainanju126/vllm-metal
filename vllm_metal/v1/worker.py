@@ -233,6 +233,33 @@ class MetalWorker(WorkerBase):
         """
         return self.model_runner.get_kv_cache_spec()
 
+    def get_kv_connector_handshake_metadata(
+        self,
+    ) -> dict[tuple[int, int], Any] | None:
+        """Get KV connector metadata from this worker if available.
+
+        Returned dict is keyed by `(pp_rank, tp_rank)`.
+        """
+        from vllm.distributed.kv_transfer.kv_transfer_state import (
+            ensure_kv_transfer_initialized,
+            get_kv_transfer_group,
+            has_kv_transfer_group,
+        )
+        from vllm.distributed import get_pp_group, get_tp_group
+
+        if not has_kv_transfer_group():
+            return None
+
+        connector = get_kv_transfer_group()
+        # Return None for connectors that don't need to exchange handshake
+        # metadata across workers.
+        if (metadata := connector.get_handshake_metadata()) is None:
+            return None
+
+        pp_rank = get_pp_group().rank_in_group
+        tp_rank = get_tp_group().rank_in_group
+        return {(pp_rank, tp_rank): metadata}
+
     def initialize_cache(self, num_gpu_blocks: int, num_cpu_blocks: int) -> None:
         """Initialize the KV cache.
 
@@ -249,6 +276,15 @@ class MetalWorker(WorkerBase):
         Args:
             kv_cache_config: KV cache configuration for this worker
         """
+        # Init the kv transfer connector before initialize_kv_cache, which
+        # registers the Metal paged KV cache with it (mirrors the GPUWorker
+        # ordering; without this the worker side has no connector).
+        if self.vllm_config.kv_transfer_config is not None:
+            from vllm.distributed.kv_transfer.kv_transfer_state import (
+                ensure_kv_transfer_initialized,
+            )
+
+            ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
         self.model_runner.initialize_kv_cache(kv_cache_config)
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
